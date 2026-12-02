@@ -5,7 +5,7 @@ This unofficial project reads Linux CPU and GPU temperatures and builds
 
 ## Install the script
 
-Download `flux_display.py` from the [v0.1.0 release](https://github.com/real-ity/flux-pro-noctua-display/releases/tag/v0.1.0)
+Download `flux_display.py` from the [latest release](https://github.com/real-ity/flux-pro-noctua-display/releases/latest)
 and save it in the directory where you want to run it. Python 3.10 or later
 is required. For NVIDIA temperatures, make sure `nvidia-smi` is available.
 Sending to the display also requires the system libusb and USB access
