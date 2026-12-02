@@ -42,12 +42,17 @@ Run without a mode flag to print the readings and packet without opening USB.
 python3 flux_display.py
 ```
 
-The script selects each channel automatically when it finds exactly one
-supported source. If several qualify, use `--cpu-package` or `--gpu-pci`
-with the value from `--list-sensors`. The CPU selector takes an Intel package
-number or the PCI address of an AMD `k10temp` device. The GPU selector accepts
-the full PCI address, such as `0000:01:00.0`, including the eight-digit domain
-form NVIDIA reports.
+When a channel has exactly one supported source, the script selects it.
+Selection counts sources before it reads them. A GPU bound to `nvidia` counts
+even if `nvidia-smi` is missing. An `amdgpu` GPU counts only with exactly one
+`edge` channel.
+
+If more than one source qualifies, pass `--cpu-package` or `--gpu-pci` with a
+value copied from `--list-sensors`. The CPU selector takes an Intel package
+number or the PCI address of an AMD `k10temp` device, written exactly as
+`--list-sensors` prints it. The GPU selector takes a PCI address with its
+domain, such as `0000:01:00.0`. It also accepts the eight-digit domain form
+that NVIDIA reports. `lspci` omits the domain unless you pass `-D`.
 
 ```sh
 python3 flux_display.py --cpu-package 0 --gpu-pci 0000:01:00.0
@@ -63,18 +68,32 @@ For 42.5 °C CPU and 63.2 °C GPU, the packet starts with
 
 ## Send one report
 
-Use `--send-once` to transmit once. Replace `USB_SYSFS_PORT` with the device's
-directory name under `/sys/bus/usb/devices`. Use the device entry, which has
-`busnum` and `devnum` files. The send requires read and write access to the
-corresponding `/dev/bus/usb` node and system `libusb-1.0.so.0` with
-`libusb_wrap_sys_device` and the no-discovery option.
+Use `--send-once` to transmit once. Replace `USB_SYSFS_PORT` with the display's
+device directory name under `/sys/bus/usb/devices`, such as `3-5`. To find it,
+print the directories whose USB vendor ID is `2022`:
+
+```sh
+grep -l '^2022$' /sys/bus/usb/devices/*/idVendor | xargs -n1 dirname | xargs -n1 basename
+```
 
 ```sh
 python3 flux_display.py --gpu-pci GPU_PCI_ADDRESS --usb-port USB_SYSFS_PORT --send-once
 ```
 
-The sender requires USB ID `2022:0522`, device revision `0006`, and an
-unbound interface 0. It checks the opened device's cached descriptors before
+The script does not set up device access. Before you send, make sure of the
+following:
+
+- The user running the script can read and write the display's node under
+  `/dev/bus/usb`. Regular users usually need a udev rule for that.
+- Interface 0 is unbound. If
+  `/sys/bus/usb/devices/USB_SYSFS_PORT:1.0/driver` exists, a kernel driver owns
+  the interface and the send stops.
+- The system has `libusb-1.0.so.0` from libusb 1.0.23 or later. Older versions
+  lack `libusb_wrap_sys_device` and the no-discovery option.
+
+The sender requires USB ID `2022:0522`, device revision `0006`, and interface 0
+at alternate setting 0. The message "USB interface 0 must exist and be
+unbound" also appears when `--usb-port` names the wrong device. The sender checks the opened device's cached descriptors before
 claiming the interface, then reads and checks the HID report descriptor. It
 sends one 64-byte interrupt OUT transfer to endpoint `0x03` and checks the
 transferred byte count. The descriptor read and the transfer each have a
@@ -100,9 +119,10 @@ is still unverified.
 
 Watch keeps each selection tied to its CPU package or GPU PCI device and driver.
 It can recover the same source after hwmon renumbering or a temporary loss. It
-will leave a lost source's field marked even if another device remains readable.
-If a CPU or automatically selected GPU is absent or ambiguous at startup, the
-channel stays marked until you restart with an available, unambiguous choice.
+leaves a lost source's field marked even if another device remains readable.
+If the CPU source is absent or ambiguous at startup, its channel stays marked
+until you restart with an available, unambiguous choice, with or without
+`--cpu-package`. An automatically selected GPU behaves the same way.
 An explicit `--gpu-pci` address can recover when the driver becomes available at
 that address. If Linux removes and re-enumerates the PCI device, restart watch
 to select it again.
@@ -112,19 +132,34 @@ minute, and sensor loss and recovery. A failed USB update exits with a nonzero
 status. SIGTERM and SIGINT let any in-progress USB update finish and release the
 interface before the process exits.
 
-### Run watch mode from the existing service
+### Run watch mode as a systemd service
 
-When deploying watch mode, replace the shell loop in the existing unit's
-`ExecStart` with the Python command below. Use the deployed script's absolute
-path and the GPU PCI address and USB sysfs port already configured for the host.
+Watch mode exits on the first failed USB update, so the service needs a restart
+policy. A minimal unit looks like this:
 
 ```ini
+[Unit]
+Description=Antec Flux Pro temperature display
+
+[Service]
 ExecStart=/usr/bin/python3 /absolute/path/to/flux_display.py --gpu-pci GPU_PCI_ADDRESS --usb-port USB_SYSFS_PORT --watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-Keep the existing service user, device access settings, udev rules, and restart
-policy. If you use a systemd drop-in, put an empty `ExecStart=` before the new
-line to clear the original command.
+Use the script's absolute path. If the host has more than one CPU source, add
+`--cpu-package`. Without `User=`, the service runs as root. If you set `User=`,
+that user needs the USB access described in
+[Send one report](#send-one-report).
+Save the unit as `/etc/systemd/system/flux-display.service`, then run
+`systemctl daemon-reload` and `systemctl enable --now flux-display.service`.
+
+If an existing unit already runs a shell loop, replace only its `ExecStart`
+and keep its user, device access, and restart settings. In a systemd drop-in,
+put an empty `ExecStart=` before the new line to clear the original command.
 
 ## Run the tests
 
@@ -139,7 +174,7 @@ USB. They need no hardware, libusb, `nvidia-smi`, or network access.
 | --- | --- | --- |
 | AMD and NVIDIA | Dry run, send once, watch | Verified on Proxmox |
 | Intel and AMD | Dry run, watch | Fixture only |
-| AMD and AMD | Send once, watch | Fixture only |
+| AMD and AMD | Dry run, send once, watch | Fixture only |
 | Intel and NVIDIA | Dry run | Fixture only |
 
 On Proxmox, the AMD CPU and NVIDIA GPU configuration displayed live
