@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or send one Antec Flux Pro temperature report."""
+"""Build or send Antec Flux Pro temperature reports."""
 
 import argparse
 import ctypes as C
@@ -7,20 +7,30 @@ from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
+import sys
+import time
 
 HWMON = Path("/sys/class/hwmon")
 USB = Path("/sys/bus/usb/devices")
 USB_NODES = Path("/dev/bus/usb")
 REPORT_SIZE = 64
 USB_TIMEOUT_MS = 1000
+WATCH_INTERVAL = 1.0
+HEALTH_INTERVAL = 60.0
+MISSING_TEMPERATURE = b"\xee" * 3
 IDENTITY = bytes.fromhex("22 20 22 05 06 00")  # VID, PID, bcdDevice
 HID_AND_OUT = bytes.fromhex("09 21 10 01 00 01 22 22 00 07 05 03 03 40 00 01")
 REPORT_DESCRIPTOR = bytes.fromhex(
     "06 00 ff 09 01 a1 01 09 02 15 00 26 00 ff 75 08 95 40"
     " 81 06 09 02 15 00 26 00 ff 75 08 95 40 91 06 c0"
 )
+
+
+class SensorError(ValueError):
+    """A sensor returned unusable data."""
 
 
 def read_cpu():
@@ -32,8 +42,12 @@ def read_cpu():
         if label.read_text().strip() == "Tctl"
     ]
     if len(inputs) != 1:
-        raise ValueError(f"expected one k10temp:Tctl sensor, found {len(inputs)}")
-    return Decimal(int(inputs[0].read_text().strip())).scaleb(-3)
+        raise SensorError(f"expected one k10temp:Tctl sensor, found {len(inputs)}")
+    raw = inputs[0].read_text().strip()
+    try:
+        return Decimal(int(raw)).scaleb(-3)
+    except ValueError as error:
+        raise SensorError(str(error)) from error
 
 
 def pci_address(value):
@@ -52,12 +66,16 @@ def read_gpu(pci):
     )
     rows = result.stdout.strip().splitlines()
     if len(rows) != 1:
-        raise ValueError(f"expected one NVIDIA GPU temperature, found {len(rows)} rows")
+        raise SensorError(f"expected one NVIDIA GPU temperature, found {len(rows)} rows")
     fields = [field.strip() for field in rows[0].split(",")]
-    if len(fields) != 2 or pci_address(fields[0]) != pci:
-        raise ValueError("nvidia-smi did not return the selected GPU")
+    try:
+        matches = len(fields) == 2 and pci_address(fields[0]) == pci
+    except ValueError as error:
+        raise SensorError(str(error)) from error
+    if not matches:
+        raise SensorError("nvidia-smi did not return the selected GPU")
     if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", fields[1]):
-        raise ValueError("selected GPU temperature is unavailable")
+        raise SensorError("selected GPU temperature is unavailable")
     return Decimal(fields[1])
 
 
@@ -65,13 +83,15 @@ def temperature_digits(value):
     if not value.is_finite():
         raise ValueError("temperature is unavailable")
     if not 0 <= value <= Decimal("99.9"):
-        return b"\xee" * 3
+        return MISSING_TEMPERATURE
     tenths = int(value * 10)
     return bytes((tenths // 100, tenths // 10 % 10, tenths % 10))
 
 
 def build_packet(cpu, gpu):
-    payload = bytes.fromhex("55 aa 01 01 06") + temperature_digits(cpu) + temperature_digits(gpu)
+    cpu_digits = MISSING_TEMPERATURE if cpu is None else temperature_digits(cpu)
+    gpu_digits = MISSING_TEMPERATURE if gpu is None else temperature_digits(gpu)
+    payload = bytes.fromhex("55 aa 01 01 06") + cpu_digits + gpu_digits
     return (payload + bytes((sum(payload) % 256,))).ljust(REPORT_SIZE, b"\0")
 
 
@@ -130,7 +150,10 @@ def load_libusb():
         "error_name": (C.c_char_p, (integer,)),
     }
     for name, (result, arguments) in signatures.items():
-        function = getattr(lib, "libusb_" + name)
+        try:
+            function = getattr(lib, "libusb_" + name)
+        except AttributeError as error:
+            raise ValueError(str(error)) from error
         function.restype = result
         function.argtypes = arguments
     return lib
@@ -201,16 +224,85 @@ def send_once(port, packet):
         os.close(fd)
 
 
+def watch_sample(read, name, was_missing):
+    try:
+        value = read()
+        if not value.is_finite() or not 0 <= value <= Decimal("99.9"):
+            raise SensorError(f"invalid or out-of-range temperature {value}")
+    except (SensorError, OSError, UnicodeError, InvalidOperation, subprocess.SubprocessError) as error:
+        if not was_missing:
+            print(f"{name} unavailable: {error}", file=sys.stderr, flush=True)
+        return None
+    if was_missing:
+        print(f"{name} recovered", file=sys.stderr, flush=True)
+    return value
+
+
+def watch(port, pci):
+    stopping = False
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    previous_handlers = {}
+    last_health = None
+    cpu_missing = gpu_missing = False
+    try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous_handlers[signum] = signal.signal(signum, stop)
+        while not stopping:
+            started = time.monotonic()
+            cpu = watch_sample(read_cpu, "CPU Tctl", cpu_missing)
+            cpu_missing = cpu is None
+            if stopping:
+                break
+            gpu = watch_sample(lambda: read_gpu(pci), "GPU", gpu_missing)
+            gpu_missing = gpu is None
+            if stopping:
+                break
+            packet = build_packet(cpu, gpu)
+            try:
+                send_once(port, packet)
+            except (ValueError, OSError) as error:
+                print(f"USB update failed: {error}", file=sys.stderr, flush=True)
+                return 1
+
+            now = time.monotonic()
+            if last_health is None:
+                print("First display update sent", flush=True)
+                last_health = now
+            elif now - last_health >= HEALTH_INTERVAL:
+                print("Display updates active", flush=True)
+                last_health = now
+
+            if not stopping:
+                remaining = started + WATCH_INTERVAL - time.monotonic()
+                time.sleep(remaining if remaining > 0 else WATCH_INTERVAL)
+    finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--usb-port", help="USB sysfs device basename, required with --send-once")
+    parser.add_argument("--usb-port", help="USB sysfs device basename, required with --send-once or --watch")
     parser.add_argument("--gpu-pci", required=True, help="NVIDIA PCI address (domain:bus:slot.function)")
-    parser.add_argument("--send-once", action="store_true", help="transmit once (default: dry run)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--send-once", action="store_true", help="transmit once (default: dry run)")
+    mode.add_argument("--watch", action="store_true", help="transmit about once per second")
     args = parser.parse_args(argv)
     if args.usb_port is not None and not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", args.usb_port):
         parser.error("--usb-port must be a USB sysfs device basename")
-    if args.send_once and args.usb_port is None:
-        parser.error("--send-once requires --usb-port")
+    if args.usb_port is None and (args.send_once or args.watch):
+        parser.error(f"{'--watch' if args.watch else '--send-once'} requires --usb-port")
+    if args.watch:
+        try:
+            pci = pci_address(args.gpu_pci)
+        except ValueError as error:
+            parser.exit(1, f"{parser.prog}: {error}\n")
+        return watch(args.usb_port, pci)
 
     try:
         pci = pci_address(args.gpu_pci)

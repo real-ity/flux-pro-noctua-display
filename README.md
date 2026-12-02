@@ -1,7 +1,7 @@
 # Antec Flux Pro temperature display
 
 `flux_display.py` reads AMD CPU and NVIDIA GPU temperatures on Linux and
-builds one 64-byte report for the case display. The default dry run prints
+builds 64-byte reports for the case display. The default dry run prints
 the readings and packet without opening a USB device.
 
 ## Preview a report
@@ -40,8 +40,42 @@ sends one 64-byte interrupt OUT transfer to endpoint `0x03` and checks the
 transferred byte count. The descriptor read and the transfer each have a
 one-second timeout. The script releases the interface and closes the device
 after the attempt, leaving driver binding and USB configuration to Linux.
-This is a one-shot tool for the verified descriptor layout. It has no boot
-service.
+
+## Update the display continuously
+
+Use `--watch` with `--usb-port` to send about one report per second.
+`--watch` and `--send-once` are mutually exclusive.
+
+```sh
+python3 flux_display.py --gpu-pci GPU_PCI_ADDRESS --usb-port USB_SYSFS_PORT --watch
+```
+
+Each update uses the same USB checks and claim and release as a one-shot send.
+A slow update can delay the next report. The loop skips catch-up sends.
+
+Watch mode retries both sensors each cycle. An unavailable, invalid, or
+out-of-range reading uses `ee ee ee` for that sensor's field. If both readings
+fail, both fields carry the marker. How the physical display renders the marker
+is still unverified.
+
+The process logs the first successful transfer, a health message about once per
+minute, and sensor loss and recovery. A failed USB update exits with a nonzero
+status. SIGTERM and SIGINT let any in-progress USB update finish and release the
+interface before the process exits.
+
+### Run watch mode from the existing service
+
+When deploying watch mode, replace the shell loop in the existing unit's
+`ExecStart` with the Python command below. Use the deployed script's absolute
+path and the GPU PCI address and USB sysfs port already configured for the host.
+
+```ini
+ExecStart=/usr/bin/python3 /absolute/path/to/flux_display.py --gpu-pci GPU_PCI_ADDRESS --usb-port USB_SYSFS_PORT --watch
+```
+
+Keep the existing service user, device access settings, udev rules, and restart
+policy. If you use a systemd drop-in, put an empty `ExecStart=` before the new
+line to clear the original command.
 
 ## Run the tests
 
