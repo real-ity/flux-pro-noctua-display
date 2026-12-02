@@ -1,22 +1,52 @@
 # Antec Flux Pro temperature display
 
-`flux_display.py` reads AMD CPU and NVIDIA GPU temperatures on Linux and
-builds 64-byte reports for the case display. The default dry run prints
-the readings and packet without opening a USB device.
+`flux_display.py` reads Linux CPU and GPU temperatures and builds 64-byte
+reports for the Antec Flux Pro display. To install it, copy `flux_display.py`
+and run it with Python 3.10 or later.
 
-## Preview a report
+## Choose sensors and preview a report
 
-Use Python 3.10 or later on a system with one readable `k10temp:Tctl` sensor
-and an existing `nvidia-smi`. Replace `GPU_PCI_ADDRESS` with the GPU's full
-PCI address in domain:bus:slot.function form.
+List the sources Linux exposes and see their selector values.
 
 ```sh
-python3 flux_display.py --gpu-pci GPU_PCI_ADDRESS
+python3 flux_display.py --list-sensors
 ```
 
-A missing, unreadable, or ambiguous sensor stops the run. The NVIDIA query
-times out after five seconds. The packet uses tenths of a degree, truncated
-toward zero. A reading outside 0–99.9 °C encodes as `ee ee ee`.
+The list uses CPU package identities and GPU PCI addresses. It reads sysfs
+without querying temperatures, calling `nvidia-smi`, or opening USB.
+
+| Component | Driver | Reading |
+| --- | --- | --- |
+| AMD CPU | [`k10temp`](https://docs.kernel.org/hwmon/k10temp.html) | `Tctl` |
+| Intel CPU | [`coretemp`](https://docs.kernel.org/hwmon/coretemp.html) | `Package id N` |
+| AMD GPU | [`amdgpu`](https://docs.kernel.org/gpu/amdgpu/thermal.html) | Labeled `edge` channel on the selected PCI device |
+| NVIDIA GPU | `nvidia` | `nvidia-smi` temperature for the selected PCI address |
+
+The AMD GPU needs exactly one labeled `edge` channel. Intel per-core
+channels, AMD GPU junction and memory channels, Intel GPUs, and other GPU
+drivers are outside the supported set.
+
+Run without a mode flag to print the readings and packet without opening USB.
+
+```sh
+python3 flux_display.py
+```
+
+The script selects each channel automatically when it finds exactly one
+supported source. If several qualify, use `--cpu-package` or `--gpu-pci`
+with the value from `--list-sensors`. The CPU selector takes an Intel package
+number or the PCI address of an AMD `k10temp` device. The GPU selector accepts
+the full PCI address, such as `0000:01:00.0`, including the eight-digit domain
+form NVIDIA reports.
+
+```sh
+python3 flux_display.py --cpu-package 0 --gpu-pci 0000:01:00.0
+```
+
+A missing, unreadable, or ambiguous sensor stops dry-run and send-once.
+Only NVIDIA readings require `nvidia-smi`. Its query times out after five
+seconds. The packet uses tenths of a degree, truncated toward zero. A reading
+outside 0–99.9 °C encodes as `ee ee ee`.
 
 For 42.5 °C CPU and 63.2 °C GPU, the packet starts with
 `55 aa 01 01 06 04 02 05 06 03 02 1d` and ends with 52 zero bytes.
@@ -53,10 +83,19 @@ python3 flux_display.py --gpu-pci GPU_PCI_ADDRESS --usb-port USB_SYSFS_PORT --wa
 Each update uses the same USB checks and claim and release as a one-shot send.
 A slow update can delay the next report. The loop skips catch-up sends.
 
-Watch mode retries both sensors each cycle. An unavailable, invalid, or
-out-of-range reading uses `ee ee ee` for that sensor's field. If both readings
+Watch mode retries selected sources each cycle. An unavailable, invalid, or
+out-of-range reading uses `ee ee ee` in that sensor's field. If both readings
 fail, both fields carry the marker. How the physical display renders the marker
 is still unverified.
+
+Watch keeps each selection tied to its CPU package or GPU PCI device and driver.
+It can recover the same source after hwmon renumbering or a temporary loss. It
+will leave a lost source's field marked even if another device remains readable.
+If a CPU or automatically selected GPU is absent or ambiguous at startup, the
+channel stays marked until you restart with an available, unambiguous choice.
+An explicit `--gpu-pci` address can recover when the driver becomes available at
+that address. If Linux removes and re-enumerates the PCI device, restart watch
+to select it again.
 
 The process logs the first successful transfer, a health message about once per
 minute, and sensor loss and recovery. A failed USB update exits with a nonzero
@@ -83,8 +122,19 @@ line to clear the original command.
 python3 -B -m unittest -v
 ```
 
-The tests use fixed readings and simulated USB descriptors. They need no
-display, GPU, or libusb.
+The tests use temporary sysfs trees, fake NVIDIA command results, and simulated
+USB. They need no hardware, libusb, `nvidia-smi`, or network access.
+
+| CPU and GPU | Hardware-free CLI coverage | Physical validation |
+| --- | --- | --- |
+| AMD and NVIDIA | Dry run, send once, watch | Prior lab configuration only |
+| Intel and AMD | Dry run, watch | Pending |
+| AMD and AMD | Send once, watch | Pending |
+| Intel and NVIDIA | Dry run | Pending |
+
+The fixture suite also covers multi-device selection, sensor loss and recovery,
+and exact packet bytes. The current discovery changes have had no physical
+test run.
 
 ## Protocol credits
 

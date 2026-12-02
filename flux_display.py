@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes as C
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import time
 
-HWMON = Path("/sys/class/hwmon")
+SYSFS = Path("/sys")
 USB = Path("/sys/bus/usb/devices")
 USB_NODES = Path("/dev/bus/usb")
 REPORT_SIZE = 64
@@ -29,25 +30,10 @@ REPORT_DESCRIPTOR = bytes.fromhex(
 )
 
 
+# Linux sensor discovery and selection
+
 class SensorError(ValueError):
-    """A sensor returned unusable data."""
-
-
-def read_cpu():
-    inputs = [
-        label.with_name(label.name.replace("_label", "_input"))
-        for chip in HWMON.glob("hwmon*")
-        if (chip / "name").read_text().strip() == "k10temp"
-        for label in chip.glob("temp[0-9]*_label")
-        if label.read_text().strip() == "Tctl"
-    ]
-    if len(inputs) != 1:
-        raise SensorError(f"expected one k10temp:Tctl sensor, found {len(inputs)}")
-    raw = inputs[0].read_text().strip()
-    try:
-        return Decimal(int(raw)).scaleb(-3)
-    except ValueError as error:
-        raise SensorError(str(error)) from error
+    """A source cannot be selected or read."""
 
 
 def pci_address(value):
@@ -58,7 +44,7 @@ def pci_address(value):
     return f"{int(match[1], 16):04x}:{match[2]}"
 
 
-def read_gpu(pci):
+def read_nvidia(pci):
     result = subprocess.run(
         ["nvidia-smi", "--id=" + pci, "--query-gpu=pci.bus_id,temperature.gpu",
          "--format=csv,noheader,nounits"],
@@ -77,6 +63,187 @@ def read_gpu(pci):
     if not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", fields[1]):
         raise SensorError("selected GPU temperature is unavailable")
     return Decimal(fields[1])
+
+
+def sysfs_text(path):
+    try:
+        return path.read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def resolved(path):
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def channels(chip):
+    for label in chip.glob("temp[0-9]*_label"):
+        yield sysfs_text(label), label.with_name(label.name.removesuffix("_label") + "_input")
+
+
+def read_hwmon(inputs, description):
+    if len(inputs) != 1:
+        raise SensorError(f"expected one {description} channel, found {len(inputs)}")
+    raw = inputs[0].read_text().strip()
+    try:
+        if not re.fullmatch(r"-?[0-9]+", raw):
+            raise ValueError("expected integer millidegrees")
+        return Decimal(int(raw)).scaleb(-3)
+    except ValueError as error:
+        raise SensorError(f"invalid millidegree reading for {description}: {raw!r}") from error
+
+
+@dataclass(frozen=True)
+class Source:
+    choice: str
+    driver: str
+    device: Path
+    label: str
+    pci_identity: tuple = ()
+
+    @property
+    def description(self):
+        return f"{self.driver}:{self.label}"
+
+
+class Sensors:
+    def __init__(self, sysfs):
+        self.hwmon = sysfs / "class/hwmon"
+        self.pci = sysfs / "bus/pci/devices"
+
+    def cpu_inputs(self):
+        inputs = {}
+        chips = {resolved(link) for link in self.hwmon.glob("hwmon*")}
+        for chip in chips - {None}:
+            driver = sysfs_text(chip / "name")
+            if chip.parent.name != "hwmon" or driver not in ("coretemp", "k10temp"):
+                continue
+            device = chip.parent.parent
+            for label, path in channels(chip):
+                if driver == "k10temp" and label == "Tctl":
+                    try:
+                        choice = pci_address(device.name)
+                    except ValueError:
+                        continue
+                elif driver == "coretemp" and label and re.fullmatch(r"Package id [0-9]+", label):
+                    choice = label.split()[-1]
+                else:
+                    continue
+                source = Source(choice, driver, device, label)
+                inputs.setdefault(source, []).append(path)
+        return inputs
+
+    def pci_device(self, pci):
+        device = resolved(self.pci / pci)
+        if device is None or device.name != pci:
+            return None
+        pci_class = sysfs_text(device / "class")
+        if not pci_class or not re.fullmatch(r"0x03[0-9a-f]{4}", pci_class):
+            return None
+        try:
+            node = device.stat()
+        except OSError:
+            return None
+        # The PCI device node survives hwmon and driver changes. A new node
+        # at the same address may be a different GPU of the same model.
+        ids = tuple(sysfs_text(device / name) for name in
+                    ("vendor", "device", "subsystem_vendor", "subsystem_device"))
+        return device, (node.st_dev, node.st_ino, *ids)
+
+    def gpu_source(self, pci):
+        entry = self.pci_device(pci)
+        if entry is None:
+            return None
+        device, identity = entry
+        binding = resolved(device / "driver")
+        if binding is None or binding.name not in ("amdgpu", "nvidia"):
+            return None
+        label = "edge" if binding.name == "amdgpu" else "temperature.gpu"
+        return Source(pci, binding.name, device, label, identity)
+
+    def gpu_sources(self):
+        return [source for entry in self.pci.glob("*")
+                if (source := self.gpu_source(entry.name)) is not None]
+
+    def edge_inputs(self, source):
+        return [path for chip in (source.device / "hwmon").glob("hwmon*")
+                if resolved(chip) == chip and sysfs_text(chip / "name") == "amdgpu"
+                for label, path in channels(chip) if label == source.label]
+
+    def read_cpu(self, source):
+        return read_hwmon(self.cpu_inputs().get(source, []), source.description)
+
+    def read_gpu(self, source):
+        if self.gpu_source(source.choice) != source:
+            raise SensorError(f"selected GPU {source.choice} is unavailable or changed")
+        if source.driver == "nvidia":
+            value = read_nvidia(source.choice)
+        else:
+            value = read_hwmon(self.edge_inputs(source), source.description)
+        if self.gpu_source(source.choice) != source:
+            raise SensorError(f"selected GPU {source.choice} changed during the read")
+        return value
+
+    def list_sensors(self):
+        cpus = self.cpu_inputs()
+        gpus = self.gpu_sources()
+        for kind, flag, sources in (("CPU", "--cpu-package", cpus),
+                                    ("GPU", "--gpu-pci", gpus)):
+            if not sources:
+                yield f"{kind}: no supported sources"
+            for source in sorted(sources, key=lambda item: (item.choice, item.description)):
+                status = ""
+                if source.driver == "amdgpu" and len(self.edge_inputs(source)) != 1:
+                    status = " [requires one edge channel]"
+                yield f"{kind} {flag} {source.choice} ({source.description}){status}"
+
+    def cpu_reader(self, choice):
+        return select_reader(self.cpu_inputs(), self.read_cpu, "CPU", "--cpu-package", choice)
+
+    def gpu_reader(self, choice):
+        if choice is None:
+            candidates = [source for source in self.gpu_sources()
+                          if source.driver == "nvidia" or len(self.edge_inputs(source)) == 1]
+            _, read = select_reader(candidates, self.read_gpu, "GPU", "--gpu-pci", None)
+            return read
+
+        # Pin a present PCI device even when its driver has not bound yet.
+        initial_device = self.pci_device(choice)
+        source = None
+
+        def read():
+            nonlocal source
+            if source is None:
+                candidate = self.gpu_source(choice)
+                if candidate is None:
+                    raise SensorError(f"no supported GPU at {choice}; see --list-sensors")
+                if initial_device is not None and (candidate.device, candidate.pci_identity) != initial_device:
+                    raise SensorError(f"selected GPU {choice} changed; restart to select it again")
+                source = candidate
+            return self.read_gpu(source)
+
+        return read
+
+
+def select_reader(sources, read_source, kind, flag, choice):
+    matches = [source for source in sources if choice is None or source.choice == choice]
+    if len(matches) == 1:
+        source = matches[0]
+        return source, lambda: read_source(source)
+    if matches:
+        choices = ", ".join(sorted({source.choice for source in matches}))
+        message = f"ambiguous {kind} sources ({choices}); use {flag} and --list-sensors"
+    else:
+        requested = f" matching {flag} {choice}" if choice is not None else ""
+        message = f"no supported {kind} source{requested}; see --list-sensors"
+
+    def unavailable():
+        raise SensorError(message)
+
+    return None, unavailable
 
 
 def temperature_digits(value):
@@ -238,7 +405,7 @@ def watch_sample(read, name, was_missing):
     return value
 
 
-def watch(port, pci):
+def watch(port, read_cpu, read_gpu, cpu_name):
     stopping = False
 
     def stop(_signum, _frame):
@@ -253,11 +420,11 @@ def watch(port, pci):
             previous_handlers[signum] = signal.signal(signum, stop)
         while not stopping:
             started = time.monotonic()
-            cpu = watch_sample(read_cpu, "CPU Tctl", cpu_missing)
+            cpu = watch_sample(read_cpu, cpu_name, cpu_missing)
             cpu_missing = cpu is None
             if stopping:
                 break
-            gpu = watch_sample(lambda: read_gpu(pci), "GPU", gpu_missing)
+            gpu = watch_sample(read_gpu, "GPU", gpu_missing)
             gpu_missing = gpu is None
             if stopping:
                 break
@@ -288,28 +455,38 @@ def watch(port, pci):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--usb-port", help="USB sysfs device basename, required with --send-once or --watch")
-    parser.add_argument("--gpu-pci", required=True, help="NVIDIA PCI address (domain:bus:slot.function)")
+    parser.add_argument("--gpu-pci", help="GPU PCI address (domain:bus:slot.function)")
+    parser.add_argument("--cpu-package", help="CPU package ID or k10temp PCI address from --list-sensors")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--send-once", action="store_true", help="transmit once (default: dry run)")
     mode.add_argument("--watch", action="store_true", help="transmit about once per second")
+    mode.add_argument("--list-sensors", action="store_true", help="list supported sensor choices")
     args = parser.parse_args(argv)
     if args.usb_port is not None and not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", args.usb_port):
         parser.error("--usb-port must be a USB sysfs device basename")
     if args.usb_port is None and (args.send_once or args.watch):
         parser.error(f"{'--watch' if args.watch else '--send-once'} requires --usb-port")
+    sensors = Sensors(SYSFS)
+    try:
+        if args.list_sensors:
+            for line in sensors.list_sensors():
+                print(line)
+            return 0
+
+        pci = pci_address(args.gpu_pci) if args.gpu_pci is not None else None
+        cpu_source, read_cpu = sensors.cpu_reader(args.cpu_package)
+        cpu_name = f"CPU {cpu_source.label}" if cpu_source else "CPU"
+        read_gpu = sensors.gpu_reader(pci)
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
     if args.watch:
-        try:
-            pci = pci_address(args.gpu_pci)
-        except ValueError as error:
-            parser.exit(1, f"{parser.prog}: {error}\n")
-        return watch(args.usb_port, pci)
+        return watch(args.usb_port, read_cpu, read_gpu, cpu_name)
 
     try:
-        pci = pci_address(args.gpu_pci)
-        cpu, gpu = read_cpu(), read_gpu(pci)
+        cpu, gpu = read_cpu(), read_gpu()
         packet = build_packet(cpu, gpu)
         mode = "Send once" if args.send_once else "Dry run"
-        print(f"{mode} | CPU Tctl {cpu} °C | GPU {gpu} °C")
+        print(f"{mode} | {cpu_name} {cpu} °C | GPU {gpu} °C")
         print(f"Packet ({len(packet)} bytes): {packet.hex(' ')}", flush=True)
         if args.send_once:
             send_once(args.usb_port, packet)
