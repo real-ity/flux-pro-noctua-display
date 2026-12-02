@@ -1,8 +1,18 @@
 # Antec Flux Pro temperature display
 
-`flux_display.py` reads Linux CPU and GPU temperatures and builds 64-byte
-reports for the Antec Flux Pro display. To install it, copy `flux_display.py`
-and run it with Python 3.10 or later.
+This unofficial project reads Linux CPU and GPU temperatures and builds
+64-byte reports for the Antec Flux Pro display.
+
+## Install the script
+
+Download `flux_display.py` from the [v0.1.0 release](https://github.com/real-ity/flux-pro-noctua-display/releases/tag/v0.1.0)
+and save it in the directory where you want to run it. Python 3.10 or later
+is required. For NVIDIA temperatures, make sure `nvidia-smi` is available.
+Sending to the display also requires the system libusb and USB access
+described below.
+
+If you download `SHA256SUMS` alongside the script, run
+`sha256sum --check SHA256SUMS` in the download directory before running it.
 
 ## Choose sensors and preview a report
 
@@ -127,14 +137,19 @@ USB. They need no hardware, libusb, `nvidia-smi`, or network access.
 
 | CPU and GPU | Hardware-free CLI coverage | Physical validation |
 | --- | --- | --- |
-| AMD and NVIDIA | Dry run, send once, watch | Prior lab configuration only |
-| Intel and AMD | Dry run, watch | Pending |
-| AMD and AMD | Send once, watch | Pending |
-| Intel and NVIDIA | Dry run | Pending |
+| AMD and NVIDIA | Dry run, send once, watch | Verified on Proxmox |
+| Intel and AMD | Dry run, watch | Fixture only |
+| AMD and AMD | Send once, watch | Fixture only |
+| Intel and NVIDIA | Dry run | Fixture only |
 
-The fixture suite also covers multi-device selection, sensor loss and recovery,
-and exact packet bytes. The current discovery changes have had no physical
-test run.
+On Proxmox, the AMD CPU and NVIDIA GPU configuration displayed live
+temperatures. Intel CPU and AMD GPU support have been exercised in fixtures.
+The fixtures also cover device selection, sensor loss and recovery, and exact
+packet bytes.
+
+## License
+
+This project is available under the [MIT License](LICENSE).
 
 ## Protocol credits
 
