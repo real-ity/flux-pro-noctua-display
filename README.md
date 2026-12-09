@@ -168,8 +168,9 @@ use path-based `DeviceAllow=` entries for NVIDIA device nodes.
 
 If the display unit starts before `/dev/nvidia0` and `/dev/nvidiactl` exist,
 systemd can leave those nodes out of the unit's device allowlist. They stay out
-until the display unit restarts. Until then, `nvidia-smi` cannot read the GPU
-and the GPU field shows `ee ee ee`.
+until the display unit restarts. Until then, `nvidia-smi` cannot read the GPU,
+and the script sends the missing-reading marker `ee ee ee` in the GPU field of
+each USB report.
 
 To order the display unit after NVIDIA device setup, open a drop-in for it. If
 your unit has a different name, use that name:
@@ -186,8 +187,8 @@ Wants=nvidia-persistenced.service
 After=nvidia-persistenced.service
 ```
 
-The drop-in works only if `nvidia-persistenced.service` is installed and
-creates the NVIDIA device nodes before it finishes starting. If your
+The drop-in works only if `nvidia-persistenced.service` is installed and the
+NVIDIA device nodes exist by the time it finishes starting. If your
 installation uses a different unit to make the nodes ready, name that unit
 instead.
 
@@ -205,9 +206,13 @@ To check the result, read the unit's recent log:
 journalctl -u flux-display.service -n 20 --no-pager
 ```
 
-The log should show `First display update sent` after the restart and no
-`GPU unavailable` line. The drop-in changes only the start order. The minimal
-unit above stays the same, and the drop-in grants no new device access.
+Read only the lines after the unit's latest `Started` line. Earlier lines can
+hold errors from before the restart. The new lines should include
+`First display update sent` and no `GPU unavailable` line.
+
+The drop-in requests the NVIDIA service and orders the display unit after it.
+The minimal unit above stays the same, and the drop-in grants no new device
+access.
 
 ## Run the tests
 
