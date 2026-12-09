@@ -161,6 +161,54 @@ If an existing unit already runs a shell loop, replace only its `ExecStart`
 and keep its user, device access, and restart settings. In a systemd drop-in,
 put an empty `ExecStart=` before the new line to clear the original command.
 
+#### Start the service after the NVIDIA device nodes exist
+
+Skip this step if the host has no NVIDIA GPU. Also skip it if the unit does not
+use path-based `DeviceAllow=` entries for NVIDIA device nodes.
+
+If the display unit starts before `/dev/nvidia0` and `/dev/nvidiactl` exist,
+systemd can leave those nodes out of the unit's device allowlist. They stay out
+until the display unit restarts. Until then, `nvidia-smi` cannot read the GPU
+and the GPU field shows `ee ee ee`.
+
+To order the display unit after NVIDIA device setup, open a drop-in for it. If
+your unit has a different name, use that name:
+
+```sh
+sudo systemctl edit flux-display.service
+```
+
+Add these lines and save:
+
+```ini
+[Unit]
+Wants=nvidia-persistenced.service
+After=nvidia-persistenced.service
+```
+
+The drop-in works only if `nvidia-persistenced.service` is installed and
+creates the NVIDIA device nodes before it finishes starting. If your
+installation uses a different unit to make the nodes ready, name that unit
+instead.
+
+If the display unit is already running, reload systemd and restart only the
+display unit:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart flux-display.service
+```
+
+To check the result, read the unit's recent log:
+
+```sh
+journalctl -u flux-display.service -n 20 --no-pager
+```
+
+The log should show `First display update sent` after the restart and no
+`GPU unavailable` line. The drop-in changes only the start order. The minimal
+unit above stays the same, and the drop-in grants no new device access.
+
 ## Run the tests
 
 ```sh
